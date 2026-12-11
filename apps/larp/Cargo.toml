@@ -29,8 +29,11 @@ walkdir.workspace = true
 larp-tracy.workspace = true
 larp-ultrawide.workspace = true
 tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
+# Enables periodic __llvm_profile_write_file flush in PGO-instrumented builds.
+pgo = []
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

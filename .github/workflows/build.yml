@@ -1,0 +1,180 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -C target-cpu=x86-64-v3
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Rust toolchain (reads rust-toolchain.toml automatically)
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vodka-cargo
+          workspaces: |
+            . -> target
+            launcher/src-tauri -> target/launcher
+
+      # Node for the launcher web UI (corepack manages pnpm)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Enable corepack and install pnpm
+        shell: pwsh
+        run: |
+          corepack enable
+          corepack prepare pnpm@9 --activate
+
+      # Find DXC from the Windows SDK pre-installed on the runner
+      - name: Locate DXC
+        id: dxc
+        shell: pwsh
+        run: |
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kits -Directory |
+            Where-Object Name -Match '^\d+\.\d+' |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1 |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' }
+          if (-not (Test-Path $dxc)) { throw "DXC not found under $kits" }
+          "DXC=$dxc" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Found DXC: $dxc"
+
+      # Build vodka.exe (fat LTO, single codegen unit, PGO if profile exists)
+      - name: Check for PGO profile
+        id: pgo
+        shell: pwsh
+        run: |
+          $profdata = 'pgo\vodka.profdata'
+          if (Test-Path $profdata) {
+            $size = [math]::Round((Get-Item $profdata).Length / 1KB)
+            Write-Host "PGO profile found: $profdata ($size KB)"
+            "has_profile=true" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "PROFDATA=$((Resolve-Path $profdata).Path)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            Write-Host "No PGO profile — building without PGO"
+            "has_profile=false" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Build vodka.exe
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          VODKA_BUILD_ID: ${{ github.sha }}-ci
+        run: |
+          if ('${{ steps.pgo.outputs.has_profile }}' -eq 'true') {
+            Write-Host "Building with PGO profile" -ForegroundColor Cyan
+            $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -Cprofile-use=$env:PROFDATA"
+          }
+          cargo build --release -p larp --target x86_64-pc-windows-msvc
+
+      # Build the launcher
+      - name: Install launcher dependencies
+        shell: pwsh
+        working-directory: launcher
+        run: |
+          # pnpm 9 requires 'packages' in pnpm-workspace.yaml; the repo's file
+          # only has .npmrc-style settings, so convert it for the CI build.
+          $ws = Get-Content pnpm-workspace.yaml -Raw
+          Set-Content .npmrc ($ws -replace 'nodeLinker','node-linker' -replace 'storeDir','store-dir').Trim()
+          Set-Content pnpm-workspace.yaml 'packages: []'
+          pnpm install --frozen-lockfile
+
+      - name: Build launcher web UI
+        shell: pwsh
+        working-directory: launcher
+        run: pnpm build
+
+      - name: Build launcher executable
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/launcher
+          VODKA_BUILD_ID: ${{ github.sha }}-ci
+        run: |
+          Push-Location launcher/src-tauri
+          cargo build --release
+          Pop-Location
+
+      # Collect artifacts
+      - name: Prepare release folder
+        shell: pwsh
+        run: |
+          $dist = 'dist\vodka-win64'
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          New-Item -ItemType Directory -Path "$dist\shader-replace" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$dist\licenses" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$dist\scripts" -Force | Out-Null
+
+          Copy-Item 'target\x86_64-pc-windows-msvc\release\vodka.exe' "$dist\vodka.exe"
+          Copy-Item 'target\launcher\release\larp-launcher.exe' "$dist\vodka-launcher.exe"
+          Copy-Item LICENSE "$dist\"
+          Copy-Item README.md "$dist\"
+          Copy-Item CHANGELOG.md "$dist\"
+          Copy-Item 'scripts\get-runtimes.ps1' "$dist\scripts\"
+          Copy-Item 'crates\larp-gpu\d3d12ma\LICENSE.txt' "$dist\licenses\D3D12MA-LICENSE.txt"
+          Copy-Item 'crates\larp-gpu\d3d12ma\NOTICES.txt' "$dist\licenses\D3D12MA-NOTICES.txt"
+          if (Test-Path 'crates\larp-ultrawide\CREDITS.txt') {
+            Copy-Item 'crates\larp-ultrawide\CREDITS.txt' "$dist\licenses\VI-Ultrawide-CREDITS.txt"
+          }
+
+          # Shader replacements (compiled by build.rs during cargo build)
+          $shaderOut = 'target\shader-replace'
+          if (Test-Path $shaderOut) {
+            Get-ChildItem $shaderOut -File | ForEach-Object {
+              Copy-Item $_.FullName "$dist\shader-replace\"
+            }
+          }
+
+          $hash = (Get-FileHash -Algorithm SHA256 "$dist\vodka.exe").Hash.ToLowerInvariant()
+          "vodka.exe SHA256: $hash" | Out-File "$dist\BUILD-INFO.txt" -Encoding utf8
+          "Commit: $env:GITHUB_SHA" | Out-File "$dist\BUILD-INFO.txt" -Append -Encoding utf8
+          "Built: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC' -AsUTC)" | Out-File "$dist\BUILD-INFO.txt" -Append -Encoding utf8
+          "PGO: ${{ steps.pgo.outputs.has_profile }}" | Out-File "$dist\BUILD-INFO.txt" -Append -Encoding utf8
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-win64
+          path: dist/vodka-win64/
+          compression-level: 9
+
+      # Create a release when a version tag is pushed
+      - name: Create zip for release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          Compress-Archive -Path 'dist\vodka-win64\*' -DestinationPath 'dist\vodka-win64.zip'
+          $hash = (Get-FileHash -Algorithm SHA256 'dist\vodka-win64.zip').Hash.ToLowerInvariant()
+          "$hash  vodka-win64.zip" | Out-File 'dist\SHA256SUMS.txt' -Encoding ascii
+
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/vodka-win64.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

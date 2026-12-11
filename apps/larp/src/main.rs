@@ -5,6 +5,7 @@
 
 mod agility;
 mod census;
+mod clean_exit;
 mod copyback;
 mod heap_events;
 mod hooks;
@@ -267,6 +268,7 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                clean_exit::start();
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }

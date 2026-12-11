@@ -1,0 +1,135 @@
+name: PGO Instrument
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile_dir_name:
+        description: "Name for the profile output folder baked into the exe (default: pgo-profiles)"
+        required: false
+        default: pgo-profiles
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  instrument:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          targets: x86_64-pc-windows-msvc
+          components: llvm-tools
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vodka-cargo
+          workspaces: . -> target
+
+      # Find DXC from the Windows SDK pre-installed on the runner
+      - name: Locate DXC
+        id: dxc
+        shell: pwsh
+        run: |
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kits -Directory |
+            Where-Object Name -Match '^\d+\.\d+' |
+            Sort-Object { [version]$_.Name } -Descending |
+            Select-Object -First 1 |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' }
+          if (-not (Test-Path $dxc)) { throw "DXC not found under $kits" }
+          "DXC=$dxc" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Found DXC: $dxc"
+
+      # Build instrumented vodka.exe (thin LTO for faster compile)
+      - name: Build instrumented vodka.exe
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          VODKA_BUILD_ID: ${{ github.sha }}-pgo-instrument
+        run: |
+          $profileDir = '${{ inputs.profile_dir_name }}'
+          if (-not $profileDir) { $profileDir = 'pgo-profiles' }
+          $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -Cprofile-generate=$profileDir"
+          Write-Host "Building with profile-generate=$profileDir"
+          cargo build --release -p larp --features pgo --target x86_64-pc-windows-msvc
+
+      # Find llvm-profdata and bundle it with the artifact
+      - name: Locate llvm-profdata
+        id: profdata-tool
+        shell: pwsh
+        run: |
+          $sysroot = (rustc --print sysroot).Trim()
+          $tool = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\llvm-profdata.exe'
+          if (-not (Test-Path $tool)) { throw "llvm-profdata not found at $tool" }
+          "LLVM_PROFDATA=$tool" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Found: $tool"
+
+      # Package: instrumented exe + merge tool + helper script
+      - name: Prepare PGO kit
+        shell: pwsh
+        run: |
+          $kit = 'dist\pgo-kit'
+          New-Item -ItemType Directory -Path $kit -Force | Out-Null
+
+          Copy-Item 'target\x86_64-pc-windows-msvc\release\vodka.exe' "$kit\vodka.exe"
+          Copy-Item '${{ steps.profdata-tool.outputs.LLVM_PROFDATA }}' "$kit\llvm-profdata.exe"
+
+          # Helper script: merge profiles after playing
+          @'
+          # merge-profiles.ps1
+          # Run this AFTER playing with the instrumented vodka.exe
+          # Usage: .\merge-profiles.ps1 [-ProfileDir pgo-profiles] [-Output vodka.profdata]
+          param(
+              [string]$ProfileDir = 'pgo-profiles',
+              [string]$Output = 'vodka.profdata'
+          )
+          $ErrorActionPreference = 'Stop'
+          $profdata = Join-Path $PSScriptRoot 'llvm-profdata.exe'
+          if (-not (Test-Path $profdata)) { throw "llvm-profdata.exe not found next to this script" }
+
+          $profraw = @(Get-ChildItem -LiteralPath $ProfileDir -Filter '*.profraw' -ErrorAction SilentlyContinue)
+          if ($profraw.Count -eq 0) { throw "No .profraw files found in $ProfileDir. Play the game first!" }
+          Write-Host "Found $($profraw.Count) profile file(s) in $ProfileDir"
+
+          & $profdata merge -o $Output $ProfileDir
+          if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed" }
+
+          $size = [math]::Round((Get-Item $Output).Length / 1KB)
+          Write-Host "`nMerged profile: $Output ($size KB)" -ForegroundColor Green
+          Write-Host "Next: copy $Output into the vodka repo at pgo\vodka.profdata and commit it."
+          '@ | Out-File "$kit\merge-profiles.ps1" -Encoding utf8
+
+          @"
+          PGO Instrumented Build
+          ======================
+          Commit: $env:GITHUB_SHA
+          Built: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC' -AsUTC)
+
+          How to use:
+          1. Copy vodka.exe to your vodka-win64 folder (back up the original)
+          2. Launch the game and play 5-10 minutes (varied scenes = better profile)
+          3. Close the game — .profraw files appear in vodka-win64\${{ inputs.profile_dir_name }}
+          4. Copy the pgo-profiles folder next to merge-profiles.ps1
+          5. Run: .\merge-profiles.ps1
+          6. Commit the resulting vodka.profdata to the repo at pgo\vodka.profdata
+          7. Push — the next CI build uses it automatically
+          "@ | Out-File "$kit\README.txt" -Encoding utf8
+
+          $hash = (Get-FileHash -Algorithm SHA256 "$kit\vodka.exe").Hash.ToLowerInvariant()
+          Write-Host "vodka.exe SHA256: $hash"
+
+      - name: Upload PGO kit
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgo-instrument-kit
+          path: dist/pgo-kit/
+          compression-level: 9
+          retention-days: 30
