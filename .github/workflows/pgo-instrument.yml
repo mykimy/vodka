@@ -54,8 +54,9 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_LTO: thin
           VODKA_BUILD_ID: ${{ github.sha }}-pgo-instrument
+          PROFILE_DIR_NAME: ${{ inputs.profile_dir_name }}
         run: |
-          $profileDir = '${{ inputs.profile_dir_name }}'
+          $profileDir = $env:PROFILE_DIR_NAME
           if (-not $profileDir) { $profileDir = 'pgo-profiles' }
           $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -Cprofile-generate=$profileDir"
           Write-Host "Building with profile-generate=$profileDir"
@@ -75,6 +76,8 @@ jobs:
       # Package: instrumented exe + merge tool + helper script
       - name: Prepare PGO kit
         shell: pwsh
+        env:
+          PROFILE_DIR_NAME: ${{ inputs.profile_dir_name }}
         run: |
           $kit = 'dist\pgo-kit'
           New-Item -ItemType Directory -Path $kit -Force | Out-Null
@@ -116,7 +119,7 @@ jobs:
           How to use:
           1. Copy vodka.exe to your vodka-win64 folder (back up the original)
           2. Launch the game and play 5-10 minutes (varied scenes = better profile)
-          3. Close the game — .profraw files appear in vodka-win64\${{ inputs.profile_dir_name }}
+          3. Close the game — .profraw files appear in vodka-win64\$env:PROFILE_DIR_NAME
           4. Copy the pgo-profiles folder next to merge-profiles.ps1
           5. Run: .\merge-profiles.ps1
           6. Commit the resulting vodka.profdata to the repo at pgo\vodka.profdata

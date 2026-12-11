@@ -112,7 +112,7 @@ switch ($Phase) {
 
         Push-Location $repo
         try {
-            cargo build --release --locked -p larp --target $targetTriple
+            cargo build --release -p larp --target $targetTriple
             if ($LASTEXITCODE -ne 0) { throw "Instrumented build failed." }
         } finally {
             Pop-Location
@@ -183,7 +183,7 @@ Next steps:
 
         Push-Location $repo
         try {
-            cargo build --release --locked -p larp --target $targetTriple
+            cargo build --release -p larp --target $targetTriple
             if ($LASTEXITCODE -ne 0) { throw "PGO-optimized build failed." }
         } finally {
             Pop-Location

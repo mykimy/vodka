@@ -29,8 +29,12 @@ fn start_pgo_flush() {
             .name("pgo-flush".into())
             .spawn(|| loop {
                 thread::sleep(PGO_FLUSH_INTERVAL);
-                unsafe { __llvm_profile_write_file() };
-                tracing::debug!("pgo-flush: profile data written");
+                let r = unsafe { __llvm_profile_write_file() };
+                if r != 0 {
+                    tracing::warn!("pgo-flush: write failed ({})", r);
+                } else {
+                    tracing::debug!("pgo-flush: profile data written");
+                }
             })
             .ok();
     }
@@ -38,7 +42,7 @@ fn start_pgo_flush() {
 
 fn hotkey_loop() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, MOD_CONTROL, VK_F10,
+        RegisterHotKey, UnregisterHotKey, MOD_CONTROL, VK_F10,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 
@@ -53,6 +57,8 @@ fn hotkey_loop() {
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
                 tracing::info!("clean-exit: Ctrl+F10 pressed — shutting down");
+                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+                larp_gpu::pipeline::save_pipeline_cache();
                 std::process::exit(0);
             }
         }
